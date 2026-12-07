@@ -4,4 +4,6 @@
 pub enum CallType {
     AnthropicMessages,
     Aocr,
+    Adecisions,
+    Asystemone,
 }

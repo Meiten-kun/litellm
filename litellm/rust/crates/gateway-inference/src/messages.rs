@@ -248,7 +248,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     }
 }
 
-fn is_set(flag: Option<&Spelled<bool>>) -> bool {
+pub(crate) fn is_set(flag: Option<&Spelled<bool>>) -> bool {
     match flag {
         Some(Spelled::Value(on)) => *on,
         Some(Spelled::Text(text)) => lax_bool(&text.as_str().into()) == Some(true),
@@ -388,7 +388,7 @@ fn with_header_stream_cost(shaping: MessagesShaping, headers: &HeaderMap) -> Mes
 }
 
 /// `lax_bool(value) is True`, the rule Python reads a call's `drop_params` by.
-fn is_on(value: &Value) -> bool {
+pub(crate) fn is_on(value: &Value) -> bool {
     lax_bool(&from_json(value.clone())) == Some(true)
 }
 
