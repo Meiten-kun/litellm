@@ -152,6 +152,9 @@ pub struct TokenCall {
     /// The discount and margin key, absent where Python applies neither (`cost_per_token`)
     #[cfg_attr(feature = "serde", serde(default))]
     pub adjust: Option<AdjustFacts>,
+    /// The route's price list, read over the online one
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub channel: crate::price::Channel,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +200,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
                 data_residency: data_residency(call.data_residency.as_deref()),
                 vertex_location: call.vertex_location,
                 at: call.at,
+                channel: call.channel,
             },
             adjustments: call.adjust.map_or(AdjustmentPolicy::None, |key| {
                 AdjustmentPolicy::Apply {

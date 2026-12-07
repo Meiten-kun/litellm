@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::{
     Error,
+    pricing::PricingIdentity,
     provider::DecisionsProvider,
     types::{CatalogFacts, DecisionsBody, DecisionsRequest, DeploymentCapabilities},
     validate,
@@ -48,6 +49,7 @@ pub(crate) struct PreparedCall {
     pub headers: Vec<(String, String)>,
     pub timeout: Option<Duration>,
     pub drop_params: bool,
+    pub pricing: Option<PricingIdentity>,
 }
 
 impl PreparedCall {
@@ -155,6 +157,7 @@ pub(crate) fn prepare(
         headers,
         timeout: request.timeout,
         drop_params: request.drop_params,
+        pricing: request.pricing,
     })
 }
 

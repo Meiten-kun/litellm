@@ -140,6 +140,7 @@ mod tests {
         AdjustFacts, CallIdentity, Named, PricingRows, TokenCall, Tried, candidates,
         price_token_call, pricing_rows,
     };
+    use litellm_cost::price::Channel;
     use litellm_cost::query::{
         AdjustmentPolicy, Basis, Candidate, Header, Modalities, PriceQuery, PriceSource, Provider,
         TokenUsage, TokensQuery,
@@ -180,6 +181,7 @@ mod tests {
                     data_residency: None,
                     vertex_location: None,
                     at: jiff::Timestamp::UNIX_EPOCH,
+                    channel: Default::default(),
                 },
                 adjustments: AdjustmentPolicy::Apply {
                     provider: Some("anthropic".into()),
@@ -350,6 +352,7 @@ mod tests {
                     provider: Some(provider.into()),
                     ..AdjustFacts::default()
                 }),
+                channel: Default::default(),
             },
             None::<fn(&str) -> LoweredRow>,
         )
@@ -361,6 +364,83 @@ mod tests {
             "{} vs {listed}",
             receipt.total
         );
+    }
+
+    fn decisions_call(provider: &str, model: &str, channel: Channel) -> TokenCall {
+        TokenCall {
+            named: Named::Call(CallIdentity {
+                provider: provider.to_owned(),
+                request_model: Some(model.to_owned()),
+                response_model: Some(model.to_owned()),
+                ..CallIdentity::default()
+            }),
+            usage: usage(),
+            requested_model: Some(model.into()),
+            service_tier: None,
+            data_residency: None,
+            vertex_location: None,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            adjust: Some(AdjustFacts {
+                provider: Some(provider.into()),
+                ..AdjustFacts::default()
+            }),
+            channel,
+        }
+    }
+
+    /// A Decisions call prices by `generic_cost_per_token` as Python's `cost_per_token` does: over the row's
+    /// `_decisions` rates whatever the provider, and over its plain rates only for a provider with no branch of its
+    /// own. Perplexity's own branch, and any call off the Decisions routes, stay with Python
+    #[rstest]
+    #[case::openai_plain_rates("openai", "judge", Channel::Decisions, Some(1000.0 * 1e-6 + 100.0 * 2e-6))]
+    #[case::hosted_vllm_decisions_rates("hosted_vllm", "tuned", Channel::Decisions, Some(1000.0 * 5e-7 + 100.0 * 4e-6))]
+    #[case::perplexity_decisions_rates("perplexity", "sonar-judge", Channel::Decisions, Some(1000.0 * 3e-6 + 100.0 * 3e-6))]
+    #[case::perplexity_plain_rates_are_its_own_branch(
+        "perplexity",
+        "sonar",
+        Channel::Decisions,
+        None
+    )]
+    #[case::openai_off_the_decisions_routes("openai", "judge", Channel::Online, None)]
+    fn a_decisions_call_prices_as_python_prices_its_provider(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] channel: Channel,
+        #[case] expected: Option<f64>,
+    ) {
+        let catalog = Catalog::parse(
+            json!({
+                "judge": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+                "hosted_vllm/tuned": {"litellm_provider": "hosted_vllm", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 4e-6, "input_cost_per_token_decisions": 5e-7},
+                "perplexity/sonar-judge": {"litellm_provider": "perplexity", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 3e-6, "input_cost_per_token_decisions": 3e-6},
+                "perplexity/sonar": {"litellm_provider": "perplexity", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .value;
+        let context = PricingContext {
+            rules: catalog.capability_rules().clone(),
+            names: names(&["openai", "hosted_vllm", "perplexity"]),
+            config: Arc::new(CostConfig::default()),
+        };
+        let lookup = CostLookup::new(&catalog, &context);
+
+        let receipt = price_token_call(
+            &lookup,
+            decisions_call(provider, model, channel),
+            None::<fn(&str) -> LoweredRow>,
+        );
+
+        match (receipt, expected) {
+            (Some(receipt), Some(expected)) => assert!(
+                (receipt.total - expected).abs() < 1e-12,
+                "{} vs {expected}",
+                receipt.total
+            ),
+            (receipt, expected) => assert_eq!(receipt.map(|receipt| receipt.total), expected),
+        }
     }
 
     fn fields(row: Value) -> Fields {

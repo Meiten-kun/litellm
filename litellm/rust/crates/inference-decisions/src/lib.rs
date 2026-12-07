@@ -2,11 +2,13 @@
 
 pub mod types;
 pub use litellm_inference::Error;
+pub use pricing::{Pricing, PricingIdentity};
 pub use provider::DecisionsProvider;
 
 mod handler;
 mod images;
 mod prepare;
+mod pricing;
 mod provider;
 mod validate;
 
@@ -23,6 +25,7 @@ pub struct DecisionsRoute {
     http: litellm_http::Client,
     media: MediaFetcher,
     secrets: Arc<dyn SecretSource>,
+    pricing: Option<Arc<dyn Pricing>>,
 }
 
 impl DecisionsRoute {
@@ -35,6 +38,15 @@ impl DecisionsRoute {
             http,
             media,
             secrets,
+            pricing: None,
+        }
+    }
+
+    /// Prices each call that carries a pricing identity
+    pub fn with_pricing(self, pricing: Arc<dyn Pricing>) -> Self {
+        Self {
+            pricing: Some(pricing),
+            ..self
         }
     }
 
@@ -57,7 +69,7 @@ impl DecisionsRoute {
             let call = prepare::prepare(request, provider, &*secrets)?;
             litellm_inference::diagnostic::record_provider(&call.model, call.provider_name());
             let call = images::checked(call, &self.media).await?;
-            handler::send(&self.http, interceptors, call).await
+            handler::send(&self.http, interceptors, self.pricing.as_deref(), call).await
         })
         .await
     }

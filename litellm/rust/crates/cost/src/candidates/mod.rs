@@ -18,7 +18,9 @@ const OTHER_PATHS: [&str; 5] = [
     "replicate",
 ];
 
-/// The providers whose calls this module resolves, the ones `/v1/messages` prices Claude through
+/// The providers whose calls this module resolves: the ones `/v1/messages` prices Claude through, and the
+/// Decisions providers whose model info Python reads from the cost map alone (not Ollama, whose model info it asks the
+/// server for)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 pub enum CostProvider {
     #[strum(serialize = "anthropic")]
@@ -31,6 +33,32 @@ pub enum CostProvider {
     AzureAi,
     #[strum(serialize = "vertex_ai")]
     VertexAi,
+    #[strum(serialize = "bespoke")]
+    Bespoke,
+    #[strum(serialize = "cloudflare")]
+    Cloudflare,
+    #[strum(serialize = "empiriolabs")]
+    EmpirioLabs,
+    #[strum(serialize = "eu_jev")]
+    EuJev,
+    #[strum(serialize = "fireworks_ai")]
+    FireworksAi,
+    #[strum(serialize = "hosted_vllm")]
+    HostedVllm,
+    #[strum(serialize = "laya")]
+    Laya,
+    #[strum(serialize = "litellm_proxy")]
+    LiteLlmProxy,
+    #[strum(serialize = "lm_studio")]
+    LmStudio,
+    #[strum(serialize = "openai")]
+    OpenAi,
+    #[strum(serialize = "openrouter")]
+    OpenRouter,
+    #[strum(serialize = "perplexity")]
+    Perplexity,
+    #[strum(serialize = "vercel_ai_gateway")]
+    VercelAiGateway,
 }
 
 /// The facts of a finished call that pick its row, as `Logging.response_cost_calculator` hands them to

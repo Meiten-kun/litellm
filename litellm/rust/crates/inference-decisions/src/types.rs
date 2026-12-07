@@ -57,6 +57,8 @@ pub struct DecisionsRequest {
     pub drop_params: bool,
     pub deployment: DeploymentCapabilities,
     pub catalog: CatalogFacts,
+    /// What the call is priced with, `None` for a call Python prices another way
+    pub pricing: Option<crate::PricingIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,4 +1,4 @@
-//! What the gateway prices a Messages call with: the installed cost map, read the way the Python
+//! What the gateway prices a Messages or Decisions call with: the installed cost map, read the way the Python
 //! host's cost map reads it, and each deployment's pricing identity, as Python's
 //! `_pricing_identity` sends it.
 //!
@@ -31,12 +31,13 @@ use std::sync::{Arc, LazyLock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
 use litellm_cost::adjust::CostConfig;
+use litellm_cost::candidates::{TokenCall, price_token_call};
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
 use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
-use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
+use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
@@ -129,6 +130,14 @@ impl Pricing for CostMapPricing {
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
         Some(self)
+    }
+}
+
+impl litellm_inference_decisions::Pricing for CostMapPricing {
+    fn price(&self, call: TokenCall) -> Option<Receipt> {
+        let read = self.read();
+        let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
+        price_token_call(&lookup, call, None::<fn(&str) -> LoweredRow>)
     }
 }
 

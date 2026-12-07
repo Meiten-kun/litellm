@@ -18,12 +18,14 @@ use litellm_host::interceptors::{
 use crate::{
     Error,
     prepare::{CallerFormat, PreparedCall, refuse},
+    pricing::{PricedDecision, Pricing},
     types::{DecisionsReply, DecisionsResponseBody},
 };
 
 pub(crate) async fn send(
     http: &litellm_http::Client,
     interceptors: &impl Interceptors<Error>,
+    pricing: Option<&dyn Pricing>,
     call: PreparedCall,
 ) -> Result<DecisionsReply, Error> {
     let provider = call.provider_name();
@@ -87,8 +89,8 @@ pub(crate) async fn send(
         .map_err(|error| {
             Error::invalid_response(ErrorDetail::invalid("Decisions response", error)).after_send()
         })?;
+    let cost = cost(&call, &response, pricing);
     let reply = reply(response, call);
-    let reported = reply.provider_cost.and_then(serde_json::Number::from_f64);
     interceptors
         .result_ready(ExecutionFacts {
             provider: ProviderIdentity {
@@ -96,10 +98,42 @@ pub(crate) async fn send(
                 provider: provider.to_owned(),
             },
             source: ResultSource::Provider,
-            cost: Cost::settle(&ResultSource::Provider, reported),
+            cost,
         })
         .await?;
     Ok(reply)
+}
+
+/// The provider's own figure, or the call priced over the host's price table
+fn cost(
+    call: &PreparedCall,
+    response: &DecisionsIRResponse,
+    pricing: Option<&dyn Pricing>,
+) -> Cost {
+    let reported = call
+        .config
+        .provider_reported_cost(response)
+        .and_then(serde_json::Number::from_f64);
+    if reported.is_some() {
+        return Cost::settle(&ResultSource::Provider, reported);
+    }
+    let (Some(pricing), Some(identity), Some(usage)) = (pricing, &call.pricing, &response.usage)
+    else {
+        return Cost::Deferred;
+    };
+    let response_model = match call.format {
+        CallerFormat::OpenAi => response.model.as_deref().or(Some(&call.requested_model)),
+        CallerFormat::SystemOne => response.model.as_deref(),
+    };
+    PricedDecision {
+        provider: call.provider_name(),
+        request_model: &call.model,
+        response_model,
+        identity,
+        usage,
+        format: call.format,
+    }
+    .cost(pricing, jiff::Timestamp::now())
 }
 
 fn reply(response: DecisionsIRResponse, call: PreparedCall) -> DecisionsReply {

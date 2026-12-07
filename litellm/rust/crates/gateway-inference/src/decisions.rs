@@ -9,7 +9,7 @@ use axum::{
 };
 use litellm_inference::Error as InferenceError;
 use litellm_inference_decisions::{
-    DecisionsRoute,
+    DecisionsRoute, PricingIdentity,
     types::{
         CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
         DeploymentCapabilities,
@@ -26,6 +26,7 @@ use crate::{
     error::ErrorFormat,
     messages::{is_on, is_set},
     model_restamp::ReportedModel,
+    pricing,
     record::Recorder,
     request::JsonObject,
     routing::{self, Host, Prompt, RouteAttempt},
@@ -131,6 +132,13 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 &params.model,
                 params.custom_llm_provider.as_deref(),
             ),
+            pricing: pricing::identity(deployment, cost_map.catalog(), &|_| None).map(|identity| {
+                PricingIdentity {
+                    deployment_id: identity.deployment_id,
+                    base_model: identity.base_model,
+                    data_residency: identity.data_residency,
+                }
+            }),
         }
     }
 }
