@@ -639,4 +639,84 @@ mod tests {
         assert_eq!(sides(&priced), (0.0, 0.0));
         assert!(priced.lines.is_empty());
     }
+
+    /// The rates of the bundled `gpt-6-luna` row, the one row listing `_decisions` prices, with
+    /// the costs Python's `decisions_cost` gives for the same calls
+    fn gpt_6_luna() -> Prices {
+        use crate::price::{Price, ServiceTier::Priority, When};
+        let online = |meter: Meter, tier, band, rate| {
+            (
+                Price::online(meter, When { tier, band }),
+                UnitPrice::new(rate).unwrap(),
+            )
+        };
+        let decisions = |meter: Meter, band, rate| {
+            (
+                Price {
+                    meter,
+                    channel: Channel::Decisions,
+                    when: When {
+                        tier: Standard,
+                        band,
+                    },
+                },
+                UnitPrice::new(rate).unwrap(),
+            )
+        };
+        Prices::new(
+            [
+                online(INPUT, Standard, BASE, 1e-7),
+                online(INPUT, Standard, over(272_000), 2e-7),
+                online(INPUT, Priority, BASE, 2e-7),
+                online(INPUT, Priority, over(272_000), 4e-7),
+                online(OUTPUT, Standard, BASE, 5e-7),
+                online(OUTPUT, Standard, over(272_000), 7.5e-7),
+                online(OUTPUT, Priority, BASE, 1e-6),
+                online(OUTPUT, Priority, over(272_000), 1.5e-6),
+                decisions(INPUT, BASE, 1e-7),
+                decisions(INPUT, over(272_000), 2e-7),
+                decisions(OUTPUT, BASE, 0.0),
+                decisions(OUTPUT, over(272_000), 0.0),
+            ]
+            .into(),
+            None,
+            Billing::default(),
+        )
+    }
+
+    #[rstest]
+    #[case::standard(1_000, Standard, (1e-4, 0.0))]
+    #[case::standard_over_272k(300_000, Standard, (0.06, 0.0))]
+    #[case::priority_keeps_its_own_rates(1_000, crate::price::ServiceTier::Priority, (2e-4, 1e-4))]
+    #[case::priority_over_272k(300_000, crate::price::ServiceTier::Priority, (0.12, 1.5e-4))]
+    fn a_decisions_call_costs_what_python_bills_it(
+        #[case] prompt_tokens: u64,
+        #[case] tier: crate::price::ServiceTier,
+        #[case] expected: (f64, f64),
+    ) {
+        let call = CallContext {
+            tier,
+            channel: Channel::Decisions,
+            ..call()
+        };
+        let Outcome::Priced(priced) = calculate(
+            &gpt_6_luna(),
+            &Adjustments::default(),
+            &text(prompt_tokens, prompt_tokens, 100),
+            &call,
+        ) else {
+            panic!("a decisions call is priced");
+        };
+        let (prompt, completion) = sides(&priced);
+        assert!(
+            (prompt - expected.0).abs() < 1e-12,
+            "{prompt} != {}",
+            expected.0
+        );
+        assert!(
+            (completion - expected.1).abs() < 1e-12,
+            "{completion} != {}",
+            expected.1
+        );
+    }
 }
