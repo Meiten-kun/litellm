@@ -25,6 +25,8 @@ use crate::vertex_ai::common_utils::join_api_base;
 
 const RESERVED_HEADERS: [&str; 2] = ["authorization", "content-type"];
 const DATA_URL_PREFIX: &str = "data:";
+/// The key LiteLLM fills in for hosts that need none. A provider whose key is optional sends none
+pub const PLACEHOLDER_API_KEY: &str = "fake-api-key";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecisionsInputLimits {
@@ -270,26 +272,36 @@ pub trait BaseDecisionsConfig: Send + Sync {
         body: &[u8],
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
-        let unreadable = |source| DecisionsResponseError::Unreadable {
-            provider: custom_llm_provider.to_owned(),
-            source,
-        };
-        let payload = serde_json::from_slice(body).map_err(unreadable)?;
-        let response = self
-            .parse_response(payload, request)
-            .map_err(|error| match error {
-                DecisionsParseError::Shape(source) => unreadable(source),
-                DecisionsParseError::UnmatchedAnswers(reason) => {
-                    DecisionsResponseError::UnmatchedAnswers(reason)
-                }
-            })?;
-        if !self.confidence_optional() && response.answers.iter().any(lacks_confidence) {
-            return Err(DecisionsResponseError::MissingConfidence {
-                provider: custom_llm_provider.to_owned(),
-            });
-        }
-        Ok(response)
+        read_decisions_response(self, custom_llm_provider, body, request)
     }
+}
+
+/// Python's default `transform_decisions_response`, for a provider that adds to it
+pub fn read_decisions_response<C: BaseDecisionsConfig + ?Sized>(
+    config: &C,
+    custom_llm_provider: &str,
+    body: &[u8],
+    request: &DecisionsIRRequest,
+) -> Result<DecisionsIRResponse, DecisionsResponseError> {
+    let unreadable = |source| DecisionsResponseError::Unreadable {
+        provider: custom_llm_provider.to_owned(),
+        source,
+    };
+    let payload = serde_json::from_slice(body).map_err(unreadable)?;
+    let response = config
+        .parse_response(payload, request)
+        .map_err(|error| match error {
+            DecisionsParseError::Shape(source) => unreadable(source),
+            DecisionsParseError::UnmatchedAnswers(reason) => {
+                DecisionsResponseError::UnmatchedAnswers(reason)
+            }
+        })?;
+    if !config.confidence_optional() && response.answers.iter().any(lacks_confidence) {
+        return Err(DecisionsResponseError::MissingConfidence {
+            provider: custom_llm_provider.to_owned(),
+        });
+    }
+    Ok(response)
 }
 
 /// The System One key of each question: its name when every question has a distinct one, its
