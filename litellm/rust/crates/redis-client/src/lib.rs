@@ -30,4 +30,4 @@ pub use redis::{
     cluster_routing::Slot,
 };
 pub use script::Script;
-pub use server::ServerVersion;
+pub use server::{Feature, ServerVersion};
