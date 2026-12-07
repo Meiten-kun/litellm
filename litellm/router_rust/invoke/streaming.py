@@ -94,6 +94,7 @@ from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStrea
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+    from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
@@ -162,6 +163,20 @@ class StreamAttempt:
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
+    pod_lease: "PodAttemptLease | None" = None
+
+    def hold_pod_lease(self) -> None:
+        if self.pod_lease is not None:
+            self.pod_lease.transfer()
+
+    def close_pod_lease(self) -> None:
+        if self.pod_lease is not None:
+            self.pod_lease.close()
+
+    async def aclose_pod_lease(self) -> None:
+        if self.pod_lease is not None:
+            with anyio.CancelScope(shield=True):
+                await self.pod_lease.aclose()
 
     @property
     def model_group(self) -> str:
@@ -203,6 +218,7 @@ class StreamAttempt:
 
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
+        await self.aclose_pod_lease()
         return await self.core.recover_stream(
             "fallback",
             self.op,
@@ -213,12 +229,14 @@ class StreamAttempt:
         )
 
     def fallback_sync(self, trigger: BaseException) -> object:
+        self.close_pod_lease()
         return self.core.recover_stream_sync(
             "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
+        await self.aclose_pod_lease()
         return await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
@@ -1162,9 +1180,11 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
             )
 
     async def aclose(self) -> None:
-        await super().aclose()
-        with anyio.CancelScope(shield=True):
-            await self._close_attempt()
+        try:
+            await super().aclose()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._close_attempt()
 
     def __aiter__(self) -> "_AsyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator
         return self
@@ -1174,7 +1194,9 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
 
 
 class _SyncChatStream(FallbackAwareStreamWrapper):
-    def __init__(self, generator: Generator[object, None, None], model_response: CustomStreamWrapper) -> None:  # pyright: ignore[reportMissingSuperCall]  # _chat_wrapper_init calls it
+    def __init__(  # pyright: ignore[reportMissingSuperCall]  # _chat_wrapper_init calls it
+        self, generator: Generator[object, None, None], model_response: CustomStreamWrapper, attempt: StreamAttempt
+    ) -> None:
         _chat_wrapper_init(self, generator, model_response)
         self._source_stream = model_response
         self.chunks = []  # the sync twin keeps no inner chunk list
@@ -1182,6 +1204,13 @@ class _SyncChatStream(FallbackAwareStreamWrapper):
         if hidden_params is not None:
             self._hidden_params = dict(hidden_params)
         self._sync_generator: Final = generator
+        self._attempt: Final = attempt
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._attempt.close_pod_lease()
 
     def __iter__(self) -> "_SyncChatStream":  # pyright: ignore[reportIncompatibleMethodOverride]  # iterates the generator
         return self
@@ -1217,8 +1246,11 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             verbose_router_logger.debug("stream_with_fallbacks: error closing model_response: %s", e)
 
     async def close_attempt() -> None:
-        await close_model_response()
-        slot.close()
+        try:
+            await close_model_response()
+        finally:
+            slot.close()
+            await attempt.aclose_pod_lease()
 
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
@@ -1303,6 +1335,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                         )
 
     wrapped_response: Final = _AsyncChatStream(stream_with_fallbacks(), model_response, attempt, close_attempt)
+    attempt.hold_pod_lease()
     # weak, so the generator closing over it does not keep the wrapper alive
     wrapper_ref: Final[weakref.ref[FallbackAwareStreamWrapper]] = weakref.ref(wrapped_response)
     return wrapped_response
@@ -1367,8 +1400,10 @@ def wrap_chat_stream_sync(
                         close()
                     except BaseException as close_error:  # noqa: BLE001  # closing is best-effort
                         verbose_router_logger.debug("stream_with_fallbacks: error closing: %s", close_error)
+            attempt.close_pod_lease()
 
-    wrapped_response: Final = _SyncChatStream(stream_with_fallbacks(), model_response)
+    wrapped_response: Final = _SyncChatStream(stream_with_fallbacks(), model_response, attempt)
+    attempt.hold_pod_lease()
     wrapper_ref: Final[weakref.ref[FallbackAwareStreamWrapper]] = weakref.ref(wrapped_response)
     return wrapped_response
 
@@ -1453,7 +1488,10 @@ class FallbackAwareAnthropicMessagesStream:
         return await self._async_generator.__anext__()
 
     async def aclose(self) -> None:
-        await self._async_generator.aclose()
+        try:
+            await self._async_generator.aclose()
+        finally:
+            await self.attempt.aclose_pod_lease()
 
     def merge_fallback_hidden_params(
         self, fallback_hidden_params: Mapping[str, object], fallback_headers: Mapping[str, object]
@@ -1834,8 +1872,10 @@ def wrap_anthropic_stream(
                 yield item
         finally:
             await close_source(reads)
+            await attempt.aclose_pod_lease()
 
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
+    attempt.hold_pod_lease()
     return wrapper
 
 
@@ -2289,7 +2329,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         return chunk.model_copy(update={"sequence_number": self._last_sequence_number})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a response event, the only item with a sequence_number
 
     async def aclose(self) -> None:
-        await self._async_generator.aclose()
+        try:
+            await self._async_generator.aclose()
+        finally:
+            await self.attempt.aclose_pod_lease()
 
 
 _ResponsesWrapperRef: TypeAlias = "weakref.ref[FallbackResponsesStreamWrapper]"
@@ -2413,8 +2456,10 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                         await source_iterator.aclose()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above
                     except Exception as exc:  # noqa: BLE001  # closing is best-effort
                         verbose_router_logger.debug("stream_with_fallbacks(aresponses): error closing source: %s", exc)
+            await attempt.aclose_pod_lease()
 
     wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks(), attempt, source_iterator)
+    attempt.hold_pod_lease()
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper
 
@@ -2684,6 +2729,10 @@ def _reported_transcription_stream(attempt: StreamAttempt, response: object) -> 
     if not isinstance(response, LoggingAsyncTranscriptionStream):
         return response
     attempt.take_outcome()
+    if attempt.pod_lease is not None and hold_slot_until_closed(
+        response, contextlib.ExitStack(), lambda _end: None, attempt.aclose_pod_lease
+    ):
+        attempt.hold_pod_lease()
     response._iterator = _areported(attempt, response._iterator, lambda _last: 0)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the stream's own iterator, wrapped
     return response
 
@@ -2702,8 +2751,9 @@ def _reported_speech_stream(attempt: StreamAttempt, response: object) -> object:
                 attempt.report_success(0, response)
 
     slot: Final = attempt.slot if attempt.slot is not None else contextlib.ExitStack()
-    if hold_slot_until_closed(response, slot, report):
+    if hold_slot_until_closed(response, slot, report, attempt.aclose_pod_lease):
         attempt.take_outcome()
+        attempt.hold_pod_lease()
     return response
 
 
@@ -2878,9 +2928,19 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
         return response
     attempt.take_outcome()
     chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
+
+    async def close() -> None:
+        try:
+            await aclose_if_supported(chunks)
+        finally:
+            await attempt.aclose_pod_lease()
+
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
         attempt, chunks, _chat_total_tokens, fails_before_first_item=False
     )
+    if attempt.pod_lease is not None:
+        response.set_async_close_callback(close)
+        attempt.hold_pod_lease()
     return response
 
 

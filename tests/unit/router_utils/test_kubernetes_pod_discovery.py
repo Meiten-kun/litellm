@@ -1419,6 +1419,207 @@ async def test_router_session_requests_stick_to_one_pod_for_sync_and_async(
 
 
 @pytest.mark.asyncio
+async def test_router_new_sessions_avoid_busy_pods_without_moving_existing_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop: Final = asyncio.get_running_loop()
+    started: Final = asyncio.Event()
+    unblocked: Final = asyncio.Event()
+    primary: Final = _ranked_session_ips("busy")[0]
+    same_primary: Final = tuple(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)
+    fresh, after_release = same_primary[:2]
+    hosts: tuple[str, ...] = ()
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal hosts
+        hosts = (*hosts, request.url.host)
+        if not started.is_set():
+            started.set()
+            await unblocked.wait()
+        return httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+    monkeypatch.setattr(loop, "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as mock_transport:
+        _ = mock_transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=respond)
+        router: Final = Router(model_list=[_deployment()])
+        task: Final = asyncio.create_task(_router_acompletion(router, metadata={"session_id": "busy"}))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await _router_acompletion(router, metadata={"session_id": fresh})
+            await _router_acompletion(router, metadata={"session_id": "busy"})
+            await _router_acompletion(router, metadata={"session_id": fresh})
+        finally:
+            unblocked.set()
+            await task
+        await _router_acompletion(router, metadata={"session_id": after_release})
+
+    alternative: Final = _ranked_session_ips(fresh)[1]
+    assert hosts == (primary, alternative, primary, alternative, primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True), ids=("sync", "async"))
+async def test_text_completion_stream_counts_until_closed(monkeypatch: pytest.MonkeyPatch, asynchronous: bool) -> None:
+    from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    session: Final = "text-stream"
+    primary: Final = _ranked_session_ips(session)[0]
+    fresh, released = tuple(s for i in range(50) if _ranked_session_ips(s := f"text-{i}")[0] == primary)[:2]
+    pattern: Final = re.compile(r"http://10\.0\.0\.[123]:8000/v1/(?:chat/)?completions")
+    hosts: tuple[str, ...] = ()
+
+    def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def async_dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return dns()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal hosts
+        hosts = (*hosts, request.url.host)
+        if _request_body(request.content).get("stream") is not True:
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+        chunk: Final = {
+            "id": "cmpl-test",
+            "object": "text_completion",
+            "created": 1,
+            "model": "my-model",
+            "choices": [{"index": 0, "text": "part", "finish_reason": None}],
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n", headers={"Content-Type": "text/event-stream"})
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", async_dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    with respx.mock(assert_all_called=True) as transport:
+        _ = transport.post(url__regex=pattern).mock(side_effect=respond)
+        if asynchronous:
+            stream: Final = await router.atext_completion(
+                model="gpu-model", prompt="hello", stream=True, metadata={"session_id": session}
+            )
+            assert isinstance(stream, HiddenParamsAsyncIteratorWrapper)
+            try:
+                assert isinstance(await anext(stream), litellm.TextCompletionResponse)
+                await _router_acompletion(router, metadata={"session_id": fresh})
+            finally:
+                await stream.aclose()
+            await _router_acompletion(router, metadata={"session_id": released})
+        else:
+            sync_stream: Final = router.text_completion(
+                model="gpu-model",
+                prompt="hello",
+                stream=True,
+                custom_llm_provider="openai",
+                metadata={"session_id": session},
+            )
+            assert isinstance(sync_stream, TextCompletionStreamWrapper)
+            try:
+                assert next(sync_stream).choices[0].text == "part"
+                _router_completion(router, metadata={"session_id": fresh})
+            finally:
+                sync_stream.close()
+            _router_completion(router, metadata={"session_id": released})
+    assert hosts == (primary, _ranked_session_ips(fresh)[1], primary)
+
+
+def test_redis_reservation_error_still_serves_via_discovery(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from redis import Redis
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCache
+
+    def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    def disconnected(*args: object, **kwargs: object) -> object:
+        raise RedisConnectionError("unavailable")
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    monkeypatch.setattr(Redis, "info", disconnected)
+    monkeypatch.setattr(Redis, "eval", disconnected)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    monkeypatch.setattr(router.cache, "redis_cache", RedisCache(host="unused"))
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        _router_completion(router, metadata={"session_id": "fail-open"})
+    assert tuple(call.request.url.host for call in route.calls) == (_ranked_session_ips("fail-open")[0],)
+    assert sum("Kubernetes pod reservation failed" in record.getMessage() for record in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ("failure", "cancel", "stream"))
+async def test_router_releases_pod_reservation_when_attempt_ends(monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    started: Final = asyncio.Event()
+    never_finishes: Final = asyncio.Event()
+    hosts: tuple[str | None, ...] = ()
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal hosts
+        hosts = (*hosts, request.url.host)
+        body: Final = json.loads(request.content)
+        if body["messages"][0]["content"] != "first":
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+        started.set()
+        if end == "cancel":
+            await never_finishes.wait()
+        if end == "failure":
+            return httpx.Response(400, json={"error": {"message": "rejected"}})
+        chunk: Final = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "my-model",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n", headers={"Content-Type": "text/event-stream"})
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    session: Final = "attempt-end"
+    primary: Final = _ranked_session_ips(session)[0]
+    fresh: Final = next(f"next-{i}" for i in range(50) if _ranked_session_ips(f"next-{i}")[0] == primary)
+    with respx.mock(assert_all_called=True) as transport:
+        _ = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=respond)
+        router: Final = Router(model_list=[_deployment()], num_retries=0)
+        pending: Final = asyncio.create_task(
+            router.acompletion(
+                model="gpu-model",
+                messages=[{"role": "user", "content": "first"}],
+                metadata={"session_id": session},
+                stream=end == "stream",
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        if end == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        elif end == "failure":
+            with pytest.raises(litellm.BadRequestError, match="rejected"):
+                await pending
+        else:
+            stream: Final = await pending
+            await stream.aclose()
+        await _router_acompletion(router, metadata={"session_id": fresh})
+    assert hosts == (primary, primary)
+
+
+@pytest.mark.asyncio
 async def test_router_session_mapping_repeats_across_pods(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
